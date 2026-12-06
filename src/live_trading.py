@@ -110,6 +110,13 @@ class LiveTrader:
         self.account   = LiveAccount(initial_capital=initial_capital)
         self.positions: Dict[str, LivePosition] = {}
         self._started_at = datetime.now(timezone.utc).isoformat()
+        # Symbols with a close_long() currently in flight (order placed, not yet
+        # confirmed/recorded). Guards against _sltp_watcher and the main signal-exit
+        # loop both deciding to close the same real position in the same tick —
+        # without this, both coroutines can race past the `pos = self.positions.get()`
+        # check before either's `await create_order(...)` resolves, each submitting
+        # its own real sell order for the same position (see PR description).
+        self._closing: set = set()
 
     # ── Exchange helpers ───────────────────────────────────────────────────────
 
@@ -299,22 +306,43 @@ class LiveTrader:
 
     async def close_long(self, symbol: str, current_price: float,
                          reason: str) -> Optional[Trade]:
-        """Place a real sell order to close a long position."""
+        """Place a real sell order to close a long position.
+
+        _sltp_watcher (every 1s, price-based) and the main tick loop (every
+        EVAL_INTERVAL, signal-based) can both decide a position should close in
+        the same window. Both are separate asyncio tasks that read
+        self.positions, so either can pass the `pos is not None` check in its
+        caller before the other's close_long() has removed the position (that
+        removal only happens after the order confirms, several awaits later).
+        Without a guard, both submit a real sell order for the same position.
+        self._closing makes the second caller a no-op instead.
+        """
+        if symbol in self._closing:
+            logger.debug(f"[LIVE] {symbol} close already in flight ({reason}) — skipping duplicate")
+            return None
         pos = self.positions.get(symbol)
         if not pos:
             return None
+        self._closing.add(symbol)
 
         try:
-            order = await self.exchange.create_order(
-                symbol=symbol, order_type='market', side='sell', amount=pos.size
-            )
-        except CircuitBreakerOpen:
-            raise  # propagate to caller; position stays open and will be retried
-        except Exception as e:
-            logger.error(f"[LIVE] Sell order FAILED for {symbol}: {e}")
-            if self.notifier:
-                self.notifier.send_error(f"SELL FAILED {symbol} @ ${current_price:.2f} — {e} — close manually on Kraken!")
-            return None
+            try:
+                order = await self.exchange.create_order(
+                    symbol=symbol, order_type='market', side='sell', amount=pos.size
+                )
+            except CircuitBreakerOpen:
+                raise  # propagate to caller; position stays open and will be retried
+            except Exception as e:
+                logger.error(f"[LIVE] Sell order FAILED for {symbol}: {e}")
+                if self.notifier:
+                    self.notifier.send_error(f"SELL FAILED {symbol} @ ${current_price:.2f} — {e} — close manually on Kraken!")
+                return None
+            return await self._finish_close(symbol, pos, current_price, reason, order)
+        finally:
+            self._closing.discard(symbol)
+
+    async def _finish_close(self, symbol: str, pos: 'LivePosition', current_price: float,
+                            reason: str, order: dict) -> Optional[Trade]:
 
         # Verify fill — mirror open_long()'s check. Kraken market orders can
         # return status='' on the initial response before the fill is fully

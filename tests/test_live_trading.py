@@ -166,6 +166,7 @@ def _make_trader(initial_capital: float = 1000.0) -> LiveTrader:
     trader.account = LiveAccount(initial_capital=initial_capital)
     trader.positions = {}
     trader._started_at = datetime.now(timezone.utc).isoformat()
+    trader._closing = set()
     return trader
 
 
@@ -806,6 +807,80 @@ class TestCloseLong:
         cost_basis = 100.0 + entry_fee
         assert trade.pnl_pct == pytest.approx(trade.pnl / cost_basis * 100)
         assert trade.pnl_pct < 0  # must agree in sign with pnl, not report a gross +2%
+
+
+class TestCloseLongConcurrencyGuard:
+    """_sltp_watcher (price-based, every 1s) and the main tick loop (signal-based,
+    every EVAL_INTERVAL) are separate asyncio tasks that can each decide the same
+    real position should close in the same window. Both read self.positions before
+    either's close_long() removes it (removal happens only after the order
+    confirms), so without a guard both submit a real sell order for the same
+    position — and the second call's `del self.positions[symbol]` then raises
+    KeyError. Regression test for that race."""
+
+    def _run(self, coro):
+        return asyncio.run(coro)
+
+    def _setup_position(self, trader, symbol="BTC/USD",
+                        entry_price=50_000.0, size=0.001, size_usd=50.0):
+        sig = _make_signal(close=entry_price)
+        trader.positions[symbol] = LivePosition(
+            symbol=symbol,
+            entry_time=datetime.now(timezone.utc),
+            entry_price=entry_price,
+            size=size,
+            size_usd=size_usd,
+            order_id="entry-order",
+            stop_loss_price=entry_price * 0.98,
+            take_profit_price=entry_price * 1.03,
+            entry_signal=sig,
+        )
+
+    def test_concurrent_close_calls_submit_only_one_order(self):
+        trader = _make_trader()
+        self._setup_position(trader)
+
+        async def _delayed_create_order(*args, **kwargs):
+            await asyncio.sleep(0.01)  # force both callers past the pos-is-not-None check first
+            return {"id": "exit-order", "status": "closed",
+                    "average": 51_000.0, "fee": {"cost": 0.13}}
+        trader.exchange.create_order = AsyncMock(side_effect=_delayed_create_order)
+
+        async def _both():
+            return await asyncio.gather(
+                trader.close_long("BTC/USD", 51_000.0, "SIGNAL"),
+                trader.close_long("BTC/USD", 51_000.0, "STOP_LOSS"),
+            )
+
+        results = self._run(_both())
+        assert trader.exchange.create_order.call_count == 1
+        # Exactly one caller gets the real Trade; the other is a no-op (None),
+        # not a KeyError from a second del self.positions[symbol].
+        assert sorted(r is None for r in results) == [False, True]
+        assert "BTC/USD" not in trader.positions
+
+    def test_closing_guard_released_after_completion(self):
+        """The guard must not leak — a later close_long() call for the same
+        symbol (e.g. a different position opened after this one closed) must
+        not be permanently blocked."""
+        trader = _make_trader()
+        self._setup_position(trader)
+        trader.exchange.create_order = AsyncMock(return_value={
+            "id": "exit-order", "status": "closed",
+            "average": 51_000.0, "fee": {"cost": 0.13},
+        })
+        self._run(trader.close_long("BTC/USD", 51_000.0, "SIGNAL"))
+        assert "BTC/USD" not in trader._closing
+
+    def test_closing_guard_released_on_order_exception(self):
+        """A failed order must release the guard too, or every future close
+        attempt for that symbol becomes a permanent silent no-op."""
+        trader = _make_trader()
+        self._setup_position(trader)
+        trader.exchange.create_order = AsyncMock(side_effect=RuntimeError("rejected"))
+        trade = self._run(trader.close_long("BTC/USD", 51_000.0, "SIGNAL"))
+        assert trade is None
+        assert "BTC/USD" not in trader._closing
 
 
 class TestCloseLongStatusVerification:
