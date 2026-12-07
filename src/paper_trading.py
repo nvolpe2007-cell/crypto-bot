@@ -2666,6 +2666,82 @@ def _on_trade_closed(symbol: str, pos: 'PaperPosition', trade: Trade,
 _POSITIONS_FILE = os.path.join(os.path.dirname(os.path.dirname(__file__)), 'data', 'open_positions.json')
 
 
+def _signal_to_dict(sig) -> Optional[dict]:
+    """Serialize a ScientificSignal to a plain JSON-safe dict, or None.
+
+    pos.entry_signal drives post-mortem diagnosis (_diagnose), the full
+    Telegram trade-analysis notification, and most of the ML-feature columns
+    _record_to_journal writes (rsi/adx/atr/ofi/lead_lag/regime scores,
+    funding_rate, ...). Every one of those fields silently falls back to a
+    generic placeholder when sig is None — without this, EVERY position that
+    survives a restart (resume-on-crash is the normal path, not an edge case)
+    would journal garbage placeholder features for its exit instead of its
+    real entry-time context, quietly degrading the ML scorer's training data.
+    """
+    if sig is None:
+        return None
+    try:
+        return {
+            'signal':          sig.signal.value,
+            'confidence':      sig.confidence,
+            'size_mult':       sig.size_mult,
+            'ofi_score':       sig.ofi_score,
+            'lead_lag_score':  sig.lead_lag_score,
+            'regime_score':    sig.regime_score,
+            'rsi_score':       sig.rsi_score,
+            'technical_score': sig.technical_score,
+            'funding_score':   sig.funding_score,
+            'ofi':             sig.ofi,
+            'lead_lag_dir':    sig.lead_lag_dir,
+            'regime':          sig.regime,
+            'rsi':             sig.rsi,
+            'adx':             sig.adx,
+            'atr':             sig.atr,
+            'close':           sig.close,
+            'ema_fast':        sig.ema_fast,
+            'ema_slow':        sig.ema_slow,
+            'volume_ratio':    sig.volume_ratio,
+            'funding_rate':    sig.funding_rate,
+        }
+    except Exception as e:
+        logger.warning(f"[POSITIONS] Could not serialize entry_signal: {e}")
+        return None
+
+
+def _signal_from_dict(d: Optional[dict]) -> Optional['ScientificSignal']:
+    """Inverse of _signal_to_dict(). Returns None (not a crash) on any
+    malformed/missing data — a position must still restore without its
+    signal context rather than fail to load at all."""
+    if not d:
+        return None
+    try:
+        return ScientificSignal(
+            signal          = Signal(d['signal']),
+            confidence      = float(d['confidence']),
+            size_mult       = float(d['size_mult']),
+            ofi_score       = float(d['ofi_score']),
+            lead_lag_score  = float(d['lead_lag_score']),
+            regime_score    = float(d['regime_score']),
+            rsi_score       = float(d['rsi_score']),
+            technical_score = float(d['technical_score']),
+            funding_score   = float(d['funding_score']),
+            ofi             = d['ofi'],
+            lead_lag_dir    = d['lead_lag_dir'],
+            regime          = d['regime'],
+            rsi             = float(d['rsi']),
+            adx             = float(d['adx']),
+            atr             = float(d['atr']),
+            close           = float(d['close']),
+            ema_fast        = float(d['ema_fast']),
+            ema_slow        = float(d['ema_slow']),
+            volume_ratio    = float(d['volume_ratio']),
+            funding_rate    = d['funding_rate'],
+        )
+    except Exception as e:
+        logger.warning(f"[POSITIONS] Could not restore entry_signal, continuing without it: {e}")
+        return None
+
+
 def _save_open_positions(trader):
     """Dump open positions to disk so a restart can resume them.
 
@@ -2710,6 +2786,9 @@ def _save_open_positions(trader):
                 'margin_locked':    pos.margin_locked,
                 'funding_accrued':  pos.funding_accrued,
                 'last_funding_ts':  _iso(pos.last_funding_ts) if pos.last_funding_ts else None,
+                # Full signal context at entry — see _signal_to_dict for why
+                # this matters beyond just "more data."
+                'entry_signal':     _signal_to_dict(pos.entry_signal),
             })
         payload = json.dumps(_sanitize({
             'saved_at': datetime.now(timezone.utc).isoformat(),
@@ -2786,6 +2865,7 @@ def _load_open_positions(trader):
                     margin_locked        = float(p.get('margin_locked', 0.0)),
                     funding_accrued      = float(p.get('funding_accrued', 0.0)),
                     last_funding_ts      = last_funding_ts,
+                    entry_signal         = _signal_from_dict(p.get('entry_signal')),
                 )
                 trader.account.positions[p['symbol']] = pos
                 restored += 1
