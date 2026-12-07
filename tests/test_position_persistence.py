@@ -6,6 +6,7 @@ Verifies that all critical position fields survive a restart cycle, including:
 - Perp-specific state (is_perp, leverage, margin_locked, funding_accrued, last_funding_ts)
 - Probability gate context (prob_win, edges_used)
 - Entry context snapshot (spread_at_entry, sentiment_fng, sentiment_btc_dom)
+- Entry signal context (entry_signal — the full ScientificSignal at entry)
 - Core position fields (entry_price, size, side, peak excursions, cash, total_pnl)
 - Atomic write safety (no temp file left; existing file not corrupted on error)
 - Stale-snapshot warning on load
@@ -17,11 +18,15 @@ import pytest
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
+from src.indicators import Signal
+from src.scientific_strategy import ScientificSignal
 from src.paper_trading import (
     PaperTrader,
     PaperPosition,
     _save_open_positions,
     _load_open_positions,
+    _signal_to_dict,
+    _signal_from_dict,
     _POSITIONS_FILE,
 )
 
@@ -57,6 +62,18 @@ def _spot_position(
         spread_at_entry      = 0.5,
         sentiment_fng        = 55,
         sentiment_btc_dom    = 52.3,
+    )
+
+
+def _signal(confidence: float = 72.0, signal: Signal = Signal.BUY) -> ScientificSignal:
+    return ScientificSignal(
+        signal=signal, confidence=confidence, size_mult=1.2,
+        ofi_score=20.0, lead_lag_score=15.0, regime_score=10.0,
+        rsi_score=5.0, technical_score=5.0, funding_score=0.0,
+        ofi=0.42, lead_lag_dir='BUY', regime='TRENDING_UP',
+        rsi=58.3, adx=24.1, atr=112.5, close=50_000.0,
+        ema_fast=49_980.0, ema_slow=49_500.0, volume_ratio=1.35,
+        funding_rate=0.0001,
     )
 
 
@@ -768,3 +785,126 @@ class TestNaNSanitization:
         n = _load_open_positions(trader2)
         assert n == 1
         assert trader2.account.total_pnl != float('inf')
+
+
+class TestEntrySignalRoundTrip:
+    """entry_signal drives post-mortem diagnosis, the full Telegram trade
+    notification, and most of the journal's ML feature columns — before this,
+    it was silently dropped on every restart (not persisted at all), so any
+    position that survived a restart would journal placeholder features
+    (rsi=50, adx=20, ...) for its real entry context."""
+
+    def test_entry_signal_survives_restart(self, clean_positions_file):
+        trader = _fresh_trader()
+        pos = _spot_position()
+        pos.entry_signal = _signal(confidence=81.0)
+        trader.account.positions['BTC/USD'] = pos
+
+        _save_open_positions(trader)
+        trader2 = _fresh_trader()
+        _load_open_positions(trader2)
+
+        restored_sig = trader2.account.positions['BTC/USD'].entry_signal
+        assert restored_sig is not None
+        assert restored_sig.signal == Signal.BUY
+        assert restored_sig.confidence == pytest.approx(81.0)
+        assert restored_sig.rsi == pytest.approx(58.3)
+        assert restored_sig.adx == pytest.approx(24.1)
+        assert restored_sig.atr == pytest.approx(112.5)
+        assert restored_sig.ofi == pytest.approx(0.42)
+        assert restored_sig.lead_lag_dir == 'BUY'
+        assert restored_sig.regime == 'TRENDING_UP'
+        assert restored_sig.funding_rate == pytest.approx(0.0001)
+
+    def test_entry_signal_sell_side_survives(self, clean_positions_file):
+        trader = _fresh_trader()
+        pos = _spot_position(side='short')
+        pos.entry_signal = _signal(signal=Signal.SELL)
+        trader.account.positions['ETH/USD'] = pos
+
+        _save_open_positions(trader)
+        trader2 = _fresh_trader()
+        _load_open_positions(trader2)
+
+        assert trader2.account.positions['ETH/USD'].entry_signal.signal == Signal.SELL
+
+    def test_missing_entry_signal_restores_as_none(self, clean_positions_file):
+        """A position with no signal context (e.g. a reconciled/legacy entry)
+        must still load cleanly with entry_signal=None, not crash."""
+        trader = _fresh_trader()
+        pos = _spot_position()
+        pos.entry_signal = None
+        trader.account.positions['BTC/USD'] = pos
+
+        _save_open_positions(trader)
+        trader2 = _fresh_trader()
+        n = _load_open_positions(trader2)
+
+        assert n == 1
+        assert trader2.account.positions['BTC/USD'].entry_signal is None
+
+    def test_old_snapshot_without_entry_signal_key_loads_cleanly(self, clean_positions_file):
+        """A positions file written before this fix existed has no
+        'entry_signal' key at all — load must treat that exactly like None,
+        not KeyError."""
+        trader = _fresh_trader()
+        trader.account.positions['BTC/USD'] = _spot_position()
+        _save_open_positions(trader)
+
+        with open(clean_positions_file) as f:
+            data = json.load(f)
+        del data['positions'][0]['entry_signal']
+        with open(clean_positions_file, 'w') as f:
+            json.dump(data, f)
+
+        trader2 = _fresh_trader()
+        n = _load_open_positions(trader2)
+
+        assert n == 1
+        assert trader2.account.positions['BTC/USD'].entry_signal is None
+
+    def test_corrupted_entry_signal_degrades_to_none_not_crash(self, clean_positions_file):
+        """A malformed entry_signal dict (missing fields) must not prevent
+        the rest of the position from restoring."""
+        trader = _fresh_trader()
+        trader.account.positions['BTC/USD'] = _spot_position()
+        _save_open_positions(trader)
+
+        with open(clean_positions_file) as f:
+            data = json.load(f)
+        data['positions'][0]['entry_signal'] = {'signal': 'BUY'}  # missing required fields
+        with open(clean_positions_file, 'w') as f:
+            json.dump(data, f)
+
+        trader2 = _fresh_trader()
+        n = _load_open_positions(trader2)
+
+        assert n == 1, "The position itself must still restore"
+        assert trader2.account.positions['BTC/USD'].entry_signal is None
+
+    def test_signal_to_dict_round_trip_directly(self):
+        sig = _signal()
+        d = _signal_to_dict(sig)
+        restored = _signal_from_dict(d)
+
+        assert restored.signal == sig.signal
+        assert restored.confidence == pytest.approx(sig.confidence)
+        assert restored.ofi == pytest.approx(sig.ofi)
+        assert restored.regime == sig.regime
+
+    def test_signal_to_dict_none_returns_none(self):
+        assert _signal_to_dict(None) is None
+
+    def test_signal_from_dict_none_returns_none(self):
+        assert _signal_from_dict(None) is None
+
+    def test_entry_signal_present_in_serialized_json(self, clean_positions_file):
+        trader = _fresh_trader()
+        pos = _spot_position()
+        pos.entry_signal = _signal()
+        trader.account.positions['BTC/USD'] = pos
+        _save_open_positions(trader)
+
+        with open(clean_positions_file) as f:
+            data = json.load(f)
+        assert data['positions'][0]['entry_signal']['regime'] == 'TRENDING_UP'
