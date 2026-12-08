@@ -11,6 +11,8 @@ Safety guarantees:
   - Fee tracking: actual fees pulled from order response
   - Daily loss circuit breaker: halts NEW entries if realized loss exceeds
     MAX_DAILY_LOSS, without abandoning SL/TP protection on any open position
+  - Max open positions: caps concurrent real-money positions across all symbols
+    (MAX_OPEN_POSITIONS, default 4 — same default as paper's risk.max_open_positions)
   - Min confidence: 70 (higher bar than paper's 60)
 """
 
@@ -471,9 +473,10 @@ async def run_live_trading_session(exchange:          ExchangeConnection,
         trader.running = False
         return
 
-    max_daily_loss    = float(os.getenv('MAX_DAILY_LOSS', 15))
-    enable_shorts     = os.getenv('ENABLE_SHORTS', 'false').lower() == 'true'
-    session_start_pnl = trader.account.total_pnl
+    max_daily_loss     = float(os.getenv('MAX_DAILY_LOSS', 15))
+    enable_shorts      = os.getenv('ENABLE_SHORTS', 'false').lower() == 'true'
+    max_open_positions = int(os.getenv('MAX_OPEN_POSITIONS', 4))  # same default as paper's risk.max_open_positions
+    session_start_pnl  = trader.account.total_pnl
 
     if notifier:
         notifier.send_message(
@@ -719,6 +722,12 @@ async def run_live_trading_session(exchange:          ExchangeConnection,
                 # ── LONG ENTRY ─────────────────────────────────────────────────
                 if (sig.is_buy and pos is None and sig.confidence >= LIVE_MIN_CONFIDENCE
                         and not killed and not daily_loss_halted):
+                    if not _max_open_positions_ok(len(trader.positions), max_open_positions):
+                        logger.debug(
+                            f"[LIVE] {symbol} skip entry — at max open positions "
+                            f"({len(trader.positions)}/{max_open_positions})"
+                        )
+                        continue
                     if sentiment_monitor and not sentiment_monitor.allows_long(symbol):
                         continue
                     if not _atr_alive(sig):
@@ -863,6 +872,20 @@ def _atr_alive(sig: ScientificSignal) -> bool:
     if atr is None or px is None or px <= 0:
         return True
     return (atr / px) >= _ATR_ALIVE_FLOOR
+
+
+def _max_open_positions_ok(open_count: int, max_positions: int) -> bool:
+    """Caps concurrent LIVE positions across ALL symbols (real-money risk control).
+
+    paper_trading routes every entry through entry_checklist's `max_positions`
+    hard check — the first check in both build_long_checklist() and
+    build_short_checklist(). live_trading has never run it: each symbol's own
+    `pos is None` guard only stops a second entry on THAT symbol, so with enough
+    simultaneously-eligible symbols the real-money bot could open an unbounded
+    number of concurrent positions. Mirrors entry_checklist._max_positions exactly
+    (veto once open_count >= max_positions).
+    """
+    return open_count < max_positions
 
 
 def _update_chandelier_stop(pos: LivePosition, current_price: float) -> None:

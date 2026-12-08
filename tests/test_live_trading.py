@@ -67,6 +67,7 @@ from src.live_trading import (
     _sltp_circuit_alert,
     _sltp_circuit_cleared,
     _atr_alive,
+    _max_open_positions_ok,
     run_live_trading_session,
     FEE_RATE,
     ATR_TRAIL_MULT,
@@ -671,6 +672,33 @@ class TestAtrAlive:
     def test_missing_close_fails_open(self):
         sig = _make_signal(atr=500.0, close=0.0)
         assert _atr_alive(sig) is True
+
+
+# ── _max_open_positions_ok ─────────────────────────────────────────────────────────
+#
+# paper_trading routes every entry through entry_checklist's `max_positions` hard
+# check — the first check in both build_long_checklist() and build_short_checklist().
+# Before this fix, live_trading's real-money entry path never capped how many
+# symbols could be open at once: each symbol's own `pos is None` guard only stops a
+# second entry on THAT symbol. These tests guard that the live loop now refuses a
+# new entry once it is already at its configured concurrent-position cap, mirroring
+# entry_checklist._max_positions's threshold exactly (veto once open_count >= max).
+
+class TestMaxOpenPositionsOk:
+    def test_below_cap_passes(self):
+        assert _max_open_positions_ok(0, 4) is True
+        assert _max_open_positions_ok(3, 4) is True
+
+    def test_at_cap_blocks(self):
+        assert _max_open_positions_ok(4, 4) is False
+
+    def test_above_cap_blocks(self):
+        # Shouldn't occur in practice, but must never fail open.
+        assert _max_open_positions_ok(5, 4) is False
+
+    def test_cap_of_one(self):
+        assert _max_open_positions_ok(0, 1) is True
+        assert _max_open_positions_ok(1, 1) is False
 
 
 # ── close_long ───────────────────────────────────────────────────────────────────
