@@ -10,9 +10,14 @@ any agent's private memory. Rules:
 2. **`git fetch` before starting**, and read `WORKLOG.md` — master may have moved.
 3. **Stay in your lane** (lane map in `WORKLOG.md`): directional-strategy files vs.
    brain/risk/observability files. Cross-lane edits → note it in `WORKLOG.md` first.
-4. After pushing, confirm `python -m pytest tests/ -q` still collects (2 known pre-existing
-   fails). Distrust "dead code" verdicts on files with fresh tests — they may be another agent's
-   in-flight work. See memory `multi_agent_master_races`.
+4. After pushing, confirm `python -m pytest tests/ -q` still collects. The "2 known
+   pre-existing fails" note that used to live here is stale — repeated runs since at least
+   2026-06-18 (see `WORKLOG.md`) have found the suite fully green (3653/3653 as of
+   2026-12-11); a *new* run with a bare `pip install -r requirements.txt` session may instead
+   hit **collection errors** from missing `fastapi`/`pytest-asyncio`/`scikit-learn` (sandbox
+   dependency gap, not a code bug — install `requirements.txt` first). Distrust "dead code"
+   verdicts on files with fresh tests — they may be another agent's in-flight work. See memory
+   `multi_agent_master_races`.
 5. **Log your work as a NEW FILE in [`worklog/`](worklog/README.md)** —
    `worklog/YYYY-MM-DD-<agent>-<slug>.md`. Never append to `WORKLOG.md`'s archive table.
    That table was a single append-only file, so any two concurrent PRs conflicted on it by
@@ -72,8 +77,18 @@ citations: vault `Notes/SSRN Literature Scan 2026-09-10.md`. Four things change 
    arms are the survivors.
 2. **Buy/hold spread is the best simple cost mitigation** (SSRN 3253359) — enter on a strict
    signal, exit on a looser one, so positions aren't churned at the boundary. This is
-   structurally what `FUNDING_ARB_EXIT_CONFIRM_HOURS` does for the funding arms. It is **not
-   applied to the directional side**; that's an open improvement, not a done thing.
+   structurally what `FUNDING_ARB_EXIT_CONFIRM_HOURS` does for the funding arms. **Correction
+   (2026-12-11): this claim was stale.** The directional side's main signal-exit path in
+   `paper_trading.py` already does the same thing — `SIGNAL_EXIT_STREAK` (added 2026-06-15,
+   so it predates this scan) requires 2 consecutive opposing-signal bars before closing a
+   signal-driven LONG/SHORT, while entry fires immediately once the checklist + probability
+   gate pass on a single bar (regime-flip fast-exits, e.g. SHORT on TRENDING_UP, are
+   deliberately exempt — those are risk exits, not signal churn). It's implemented as a
+   bar-count debounce rather than an asymmetric magnitude threshold, so it's a narrower
+   mechanism than a true buy/hold spread, but it already serves the same purpose on the
+   directional side. What's still actually open: ATR-based SL/TP exits and other
+   risk-management exits fire on a single bar with no debounce (correctly, since those must
+   not be sticky) — don't conflate "add a buy/hold spread" with "debounce risk exits."
 3. **The proof bar is in the right family, slightly low.** Harvey, Liu & Zhu (SSRN 2249314):
    with hundreds of mined factors, t>2.0 is meaningless and the honest floor is **t > 3.0**.
    At k=7 the Šidák family bar here sits near 2.68. Don't loosen it; know it's not generous.
