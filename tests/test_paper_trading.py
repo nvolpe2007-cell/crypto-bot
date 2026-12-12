@@ -17,7 +17,10 @@ Covers:
 
 import pytest
 from datetime import datetime
-from src.paper_trading import PaperTrader, PaperPosition, _SubsystemFailureTracker
+from src.paper_trading import (
+    PaperTrader, PaperPosition, _SubsystemFailureTracker,
+    _global_funding_total_pnl,
+)
 
 
 # ── fixtures ──────────────────────────────────────────────────────────────────
@@ -694,3 +697,41 @@ class TestSubsystemFailureTracker:
         # Both can alert again on a fresh failure streak
         assert t.record_failure("BTC/USD") is False   # only 1 failure so far
         assert t.record_failure("ETH/USD") is False
+
+
+class TestGlobalFundingTotalPnl:
+    """_global_funding_total_pnl feeds the FUNDING_ARB_GLOBAL_MAX_DRAWDOWN
+    master-kill guard. The aggressive arm is disabled by default
+    (FUNDING_ARB_AGGRESSIVE_ENABLED=0), so its 'funding_arb' key is simply
+    absent from state on a fresh deploy or a wiped data/state.json -- not
+    present with a zero value. Direct dict indexing there used to raise
+    KeyError and silently disable the guard forever (caught by a broad
+    except in _merge_funding_state); .get(..., {}) must treat a missing arm
+    as a 0.0 contribution instead."""
+
+    def test_all_three_arms_present(self):
+        st = {
+            'funding_arb': {'total_pnl': 5.0},
+            'funding_arb_majors': {'total_pnl': -2.0},
+            'funding_arb_kraken': {'total_pnl': 3.5},
+        }
+        assert _global_funding_total_pnl(st) == pytest.approx(6.5)
+
+    def test_aggressive_arm_key_entirely_absent_does_not_raise(self):
+        # The documented default: FUNDING_ARB_AGGRESSIVE_ENABLED=0 means
+        # _funding_arb_sim stays None and 'funding_arb' is never written.
+        st = {
+            'funding_arb_majors': {'total_pnl': -10.0},
+            'funding_arb_kraken': {'total_pnl': 2.0},
+        }
+        assert _global_funding_total_pnl(st) == pytest.approx(-8.0)
+
+    def test_fresh_or_wiped_state_file_does_not_raise(self):
+        # Exactly what src.state.read_state() returns when data/state.json
+        # is missing or unreadable.
+        st = {'status': 'starting', 'last_update': None}
+        assert _global_funding_total_pnl(st) == 0.0
+
+    def test_empty_arm_dict_treated_as_zero(self):
+        st = {'funding_arb': {}, 'funding_arb_majors': {}, 'funding_arb_kraken': {}}
+        assert _global_funding_total_pnl(st) == 0.0

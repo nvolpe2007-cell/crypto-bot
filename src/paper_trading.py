@@ -441,6 +441,25 @@ class _SubsystemFailureTracker:
         return self._counts.get(sym, 0)
 
 
+def _global_funding_total_pnl(st: dict) -> float:
+    """Sum of all three funding-arb arms' net P&L, for the
+    FUNDING_ARB_GLOBAL_MAX_DRAWDOWN master-kill guard (CLAUDE.md Risk controls:
+    halts ALL new entries once the combined net breaches the cap).
+
+    The aggressive arm's summary only lands in `st['funding_arb']` once that
+    arm has actually run a merge cycle with a non-None sim — but
+    FUNDING_ARB_AGGRESSIVE_ENABLED defaults to 0 (quarantined), so on a fresh
+    deploy or a wiped data/state.json the key is simply absent, not zero.
+    `.get(key, {})` treats "this arm has never run" as a 0.0 contribution to
+    the total instead of raising KeyError and silently disabling the guard on
+    every single merge cycle thereafter (the broad except in
+    _merge_funding_state swallows it into a warning log line, so the
+    kill-switch never engages even when the owner has opted into it)."""
+    return (st.get('funding_arb', {}).get('total_pnl', 0.0)
+            + st.get('funding_arb_majors', {}).get('total_pnl', 0.0)
+            + st.get('funding_arb_kraken', {}).get('total_pnl', 0.0))
+
+
 # ── Main paper trading session ─────────────────────────────────────────────────
 
 async def run_paper_trading_session(exchange: ExchangeConnection,
@@ -774,9 +793,7 @@ async def run_paper_trading_session(exchange: ExchangeConnection,
                         _gcap = float(os.getenv('FUNDING_ARB_GLOBAL_MAX_DRAWDOWN', '0'))
                         if _gcap > 0:
                             from .kill_switch import is_killed as _kk, engage as _ke
-                            _gtot = (st['funding_arb'].get('total_pnl', 0.0)
-                                     + st['funding_arb_majors'].get('total_pnl', 0.0)
-                                     + st['funding_arb_kraken'].get('total_pnl', 0.0))
+                            _gtot = _global_funding_total_pnl(st)
                             if _gtot <= -_gcap and not _kk():
                                 _ke(f"global funding drawdown ${_gtot:+.2f} <= -${_gcap:.2f}")
                                 if notifier:
