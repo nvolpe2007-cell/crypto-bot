@@ -786,6 +786,28 @@ class TestCloseLong:
         assert trade.pnl == pytest.approx(-(entry_fee + exit_fee))
         assert trade.fees == pytest.approx(entry_fee + exit_fee)
 
+    def test_exit_fee_fallback_uses_exit_notional_not_entry_notional(self):
+        """Regression: when the exchange's sell order response omits fee data
+        (fee.cost missing/0 — a real Kraken failure mode this module already
+        polls fetch_order for), the flat-rate fallback must estimate the fee
+        from the EXIT notional (size * exec_price), not pos.size_usd (fixed at
+        entry). Position opens at $50,000 (size_usd=50.0); exits after a 10%
+        price pump to $55,000, so the real exit notional is $55.0, not $50.0.
+        """
+        trader = _make_trader()
+        self._setup_position(trader, entry_price=50_000.0, size=0.001, size_usd=50.0,
+                             entry_fee=0.0)
+        trader.exchange.create_order = AsyncMock(return_value={
+            "id": "exit", "status": "closed", "average": 55_000.0,
+            "fee": {"cost": 0.0},  # exchange returned no fee data -> fallback fires
+        })
+        trade = self._run(trader.close_long("BTC/USD", 55_000.0, "SIGNAL"))
+        expected_exit_fee = 0.001 * 55_000.0 * FEE_RATE  # exit notional, not entry's $50
+        assert trade.fees == pytest.approx(expected_exit_fee)
+        assert trade.pnl == pytest.approx(
+            (55_000.0 - 50_000.0) * 0.001 - 0.0 - expected_exit_fee
+        )
+
     def test_pnl_pct_is_net_of_fees_not_gross_price_delta(self):
         """Regression: pnl_pct must be computed over (size_usd + entry_fee) cost basis,
         like pnl itself — not the raw (exit-entry)/entry price delta. With heavy fees a
