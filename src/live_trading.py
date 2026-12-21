@@ -356,7 +356,11 @@ class LiveTrader:
                 )
             return None
 
-        exit_fee   = float(order.get('fee', {}).get('cost', 0) or pos.size_usd * FEE_RATE)
+        # Fallback base must be the EXIT notional (size * exec_price), not pos.size_usd
+        # (the entry-time notional, fixed at open) — those diverge by the full price
+        # move whenever this flat-rate fallback fires (missing/zero fee on the sell
+        # order), under- or over-counting the exit fee and skewing realized PnL.
+        exit_fee   = float(order.get('fee', {}).get('cost', 0) or pos.size * exec_price * FEE_RATE)
         self.account.total_fees += exit_fee
 
         # Use the actual entry fee charged at open (not a re-estimate) so realized
