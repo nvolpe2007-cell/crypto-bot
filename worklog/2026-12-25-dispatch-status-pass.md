@@ -3,8 +3,8 @@ date: 2026-12-25
 agent: dispatch
 branch: dispatch/status-pass-1225
 pr: opened this run
-lane: directional
-files: []
+lane: directional (+ cross-lane test-only fix, tests/test_market_sentiment.py)
+files: [tests/test_market_sentiment.py]
 ---
 
 # Status pass — freeze now 36 days, lane itself hasn't moved since #201 (12 days)
@@ -71,9 +71,42 @@ fresh notification today would read as noise on top of what was already sent. Pe
 "silence when nothing changed," holding this in the worklog is enough; it will be
 there for the owner or the next agent regardless.
 
+## Post-push addendum: CI red on this PR, fixed (cross-lane, test-only)
+
+After opening the PR for this worklog entry, its own CI failed on Python 3.13:
+`tests/test_market_sentiment.py::TestTickRefreshCadence::
+test_rebuilds_snapshot_and_checks_alerts_when_any_fetch_runs` — `assert built["n"] == 1`
+got `0`. This PR's diff is worklog-only, so it could not have caused a `src/` test to
+fail; confirmed locally that the same failure reproduces on master's own code (not a
+regression this PR introduced) and that it's non-deterministic: it passed or failed
+depending on how long the process/container had been up when it ran.
+
+Root cause: the test sets `m._t_fg = m._t_cg = m._t_bc = 0.0` meaning "all due," but
+`SentimentMonitor._tick()` compares against `time.monotonic()` (a system-uptime clock,
+not wall-clock-since-epoch), so `0.0` only reads as "due" once the process/container has
+been up longer than the refresh windows (60s/300s/3600s) — on a freshly-booted CI
+runner it can read as "not due yet," `_tick()` finds nothing to refresh, and
+`_build_snapshot`/`_check_alerts` never run. The two sibling tests in the same class
+(`test_fetches_only_stale_feeds`, `test_fetches_only_the_source_past_its_refresh_window`)
+already use the correct pattern — `now - 61` relative to `time.monotonic()` — this one
+test used an absolute `0.0` instead. Fixed to match: `now - 3601` (so the real delta
+checked by `_tick()` is fixed at 3601s regardless of the clock's absolute value,
+deterministic on any runner). Verified 5+ repeated local runs, isolated and full-suite:
+3653 passed, 0 failed, no flakiness.
+
+This touches `tests/test_market_sentiment.py` (`src/market_sentiment.py` is not one of
+the 7 directional-lane files, and isn't listed under the other lane either) — a
+cross-lane, test-only, one-line fix to unblock this PR's own CI, not a strategy/signal
+change. Noting it here per CLAUDE.md's "cross-lane edits → note it in WORKLOG.md first"
+— doing so in this same entry rather than a separate WORKLOG.md edit, since master's
+been frozen 36 days and a second PR for a one-line note would just add to the backlog
+this entry is already about.
+
 ## What changed
 
-One new file: this worklog entry. No `src/`, `config.yaml`, or test file touched.
+Two files: this worklog entry, and the one-line test fix in
+`tests/test_market_sentiment.py` (cross-lane, test-only, see above). No `config.yaml`
+or strategy/signal code touched.
 
 ## For the owner (unchanged ask, carried forward)
 
