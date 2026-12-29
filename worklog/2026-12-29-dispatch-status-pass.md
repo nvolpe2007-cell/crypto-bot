@@ -57,3 +57,18 @@ One new file: this worklog entry. No `src/`, `config.yaml`, or test file touched
 Merging `#109, #137, #140, #161, #189, #201` via GitHub's normal merge button, in any
 order, remains verified safe (zero mutual conflicts) and is still the fastest dent in
 the 40-day freeze without reading the other 56 open PRs first.
+
+## Addendum — cross-lane finding from this PR's own CI run (not acted on)
+
+This PR's `test (3.12)` CI leg failed on `tests/test_market_sentiment.py::
+TestTickRefreshCadence::test_rebuilds_snapshot_and_checks_alerts_when_any_fetch_runs`
+(`assert 0 == 1`), despite the diff touching only this worklog file. Root cause:
+`SentimentMonitor._tick()` (`src/market_sentiment.py:134`) uses `time.monotonic()`,
+and the test sets `self._t_fg = self._t_cg = self._t_bc = 0.0` meaning "always due" —
+true only if `time.monotonic()` already exceeds `_REFRESH_BC = 60` (the smallest
+threshold) by the time the test runs. On a CI container with low monotonic uptime at
+that point, `tasks` stays empty and the assert fails. Reproduced 0/8 locally (clock
+already well past 60s here) — environment-timing-dependent, not something this PR's
+diff could cause. `market_sentiment.py`/its tests are outside the directional-strategy
+lane, so no fix pushed; flagged on the PR (comment) for whichever lane owns it. Could
+not force a clean CI re-run — `rerun-failed-jobs` returned 403 (no permission).
